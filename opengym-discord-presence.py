@@ -159,6 +159,7 @@ def main():
         sys.exit("falta configurar: " + ", ".join(missing) + " (ver config.example.json)")
     once = "--once" in sys.argv
     rpc = None
+    beat = 0
     while True:
         try:
             p = live()
@@ -166,6 +167,15 @@ def main():
             if once:
                 print(json.dumps(pl, ensure_ascii=False, indent=2) if pl else "nada en curso")
                 return
+            # Discord deja de publicar la actividad con un socket viejo sin devolver error
+            # (visto nov 2026: ~2 días sin tarjeta). Renovar la conexión cada hora lo cura solo.
+            if rpc is not None and beat >= max(1, 3600 // POLL):
+                beat = 0
+                try:
+                    rpc.close()
+                except Exception:
+                    pass
+                rpc = None
             if rpc is None:
                 rpc = Presence(CLIENT)
                 rpc.connect()
@@ -174,6 +184,7 @@ def main():
                 rpc.update(**pl)
             else:
                 rpc.clear()
+            beat += 1
         except Exception as e:  # Discord cerrado, red, 401 del server: reintentar
             print(f"{time.strftime('%H:%M:%S')} {type(e).__name__}: {e}", flush=True)
             try:
