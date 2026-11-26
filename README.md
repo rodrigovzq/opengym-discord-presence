@@ -155,6 +155,120 @@ virtual display (~500 MB RAM).
 Docker instead: the container needs both the Discord client and this script — it is one
 process talking to a Unix socket, so nothing is gained by splitting them.
 
+## Deploying with an agent
+
+Written so an AI agent (or a person in a hurry) can deploy this without reading the rest.
+It is ordered and idempotent; only the step marked **[HUMAN]** needs a browser and a login.
+
+### Inputs — ask for all of them in one message
+
+| Input | Where it comes from |
+|---|---|
+| Discord Application ID (`client_id`) | **[HUMAN]** step 1 below |
+| openGym URL (`url`) | reachable **from the machine that runs Discord**, e.g. `http://127.0.0.1:31180` |
+| openGym `data` directory | the API container's `/data` volume (`./data` in the bundled compose) |
+| Public URL for the exercise pictures (`public_url`) | optional: any internet-reachable URL of the same app. Empty = app logo |
+
+`uid`, `secret` and `sv` are **not** asked for — the agent reads them from the data directory
+(step 3) so the key never travels through a chat.
+
+### Runbook
+
+Everything runs on the machine where the Discord client is logged in — not on the openGym
+server, unless the two are the same host.
+
+```bash
+# 0. Preflight. Both must pass before anything else.
+python3 -V && (python3 -c 'import pypresence' 2>/dev/null || pip install pypresence)
+ls -l "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/discord-ipc-0"
+```
+
+No socket = the Discord client isn't running or belongs to another user: stop and fix that
+first (see [docs/headless-discord.md](docs/headless-discord.md) if the host has no desktop).
+`XDG_RUNTIME_DIR` must be that same user's runtime dir — `/run/user/1000` for the first
+user, `/run/user/0` for root.
+
+```bash
+# 1. [HUMAN] Create the Discord application `openGym`, copy its Application ID and upload
+#    a logo with the asset key `opengym` (the fallback image). Ask only for the Application ID.
+
+# 2. Install the script (re-running is safe; it overwrites).
+sudo install -m 755 opengym-discord-presence.py /usr/local/bin/
+./opengym-discord-presence.py --selftest    # parsing/grouping check, no network
+
+# 3. Build the config from the data directory. Nothing secret is printed, and the file is
+#    created 600 in one shot. Point DATA at the openGym data dir and CLIENT at the app id;
+#    set PUBLIC only if the app is reachable from the internet (needed for the pictures).
+sudo DATA=/path/to/opengym/data CLIENT=YOUR_APP_ID PUBLIC='' python3 - <<'PY'
+import json, os, pathlib
+data = pathlib.Path(os.environ["DATA"])
+db = json.loads((data / "db.json").read_text())
+uid = db["users"][0]["id"]              # adjust if the instance has several users
+cfg = {
+    "url": os.environ.get("OG_URL") or "http://127.0.0.1:31180",
+    "public_url": os.environ.get("PUBLIC", ""),
+    "uid": uid,
+    "secret": (data / "secret").read_text().strip(),
+    "sv": next((u.get("sv") or 0 for u in db["users"] if u["id"] == uid), 0),
+    "client_id": os.environ["CLIENT"],
+    "asset": "opengym",
+    "poll": 20,
+}
+p = pathlib.Path("/etc/opengym-presence.json")
+p.write_text(json.dumps(cfg, indent=2))
+p.chmod(0o600)
+print("wrote", p, "for uid", uid, "sv", cfg["sv"])
+PY
+sudo stat -c '%a %n' /etc/opengym-presence.json    # must print 600
+
+# 4. Verify the data source BEFORE starting the service. "nada en curso" is a PASS (the
+#    URL and the admin session work; nobody is training). A payload means a workout is live.
+opengym-discord-presence.py --config /etc/opengym-presence.json --once
+
+# 5. Install and start the unit, then confirm the IPC handshake.
+sudo install -m 644 opengym-discord-presence.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now opengym-discord-presence
+sleep 10; systemctl is-active opengym-discord-presence
+journalctl -u opengym-discord-presence -n 20 --no-pager -o cat | grep -i 'conectado a Discord'
+```
+
+Edit `ExecStart`, `User` and `XDG_RUNTIME_DIR` in the unit if the paths differ from the
+defaults. Add `Requires=discord-headless.service` when Discord itself is a unit.
+
+```bash
+# 6. Prove it end to end: open a workout in the openGym app and leave the workout screen in
+#    front. Within 20 s the heartbeat exists and the card is set.
+opengym-discord-presence.py --config /etc/opengym-presence.json --once   # now prints a payload
+```
+
+The card only exists **while a workout is open**: the app heartbeats every 20 s, the server
+keeps the row 70 s in memory, and 45 s after the phone goes to the background it is dropped.
+So a blank profile between sets, or right after finishing, is correct behavior. The card is
+visible in the Discord profile popout within one poll; with no display on that host there is
+no headless way to read it — ask the owner, or check the payload with `--once`.
+
+### Agent rules
+
+- **Never** print `secret` (it is the instance's signing key: whoever holds it can act as
+  any account). Build the file with the script above and never read it back to stdout.
+- `HTTPError 401` → `secret`, `uid` or `sv` is stale. `sv` moves when the user hits *sign
+  out everywhere*; the `secret` moves if it was rotated. Rebuild the config (step 3).
+- `HTTPError 403` → that `uid` isn't an admin.
+- Card disappeared with **no error in the log**, service `RUNNING` and `--once` returning a
+  payload: the Discord IPC connection went stale — Discord keeps accepting `SET_ACTIVITY` on
+  a dead socket and publishes nothing. Fix: restart only this service; it re-handshakes.
+  The script also rotates the connection hourly on its own.
+- Pictures need `public_url` reachable from the internet: Discord's proxy fetches the image
+  from **its** servers, so a LAN/VPN/Tailscale URL renders an empty box. Without it the card
+  falls back to the `opengym` asset, which is not a failure.
+- Empty box instead of a picture with `public_url` set → that exercise has no
+  `/exercise-media/still/<id>.webp` on this openGym version.
+- Don't restart or re-login Discord to fix a card; the presence scripts reconnect by
+  themselves (`Restart=always` after a crash).
+- Uninstall: `systemctl disable --now opengym-discord-presence`, then remove
+  `/usr/local/bin/opengym-discord-presence.py`, the unit and `/etc/opengym-presence.json`.
+
 ## Troubleshooting
 
 | Symptom | Cause |
