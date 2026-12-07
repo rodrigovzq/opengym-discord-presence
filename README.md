@@ -103,7 +103,7 @@ $EDITOR config.json
 |---|---|---|---|
 | `url` | yes | `http://127.0.0.1:31180` | Where this host reaches openGym (the web container; it proxies `/api`) |
 | `public_url` | no | `url` | Same app at a URL **reachable from the internet** — Discord downloads the exercise picture from its own servers. Leave empty on a private instance and the card uses `asset` |
-| `uid` | yes | — | Your openGym user id |
+| `uid` | yes | — | Your openGym user id. Only this user's live workout is shown: activity from any other account on the instance is ignored |
 | `sv` | no | `0` | Your user's `sv` in `db.json` |
 | `secret` | yes | — | Contents of `data/secret` |
 | `client_id` | yes | — | Discord Application ID |
