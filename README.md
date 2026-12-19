@@ -1,3 +1,5 @@
+**English** | [Español](README.es.md)
+
 # opengym-discord-presence
 
 Show your live workout from [openGym](https://gitlab.com/DuarteSantos28/opengym) as a
